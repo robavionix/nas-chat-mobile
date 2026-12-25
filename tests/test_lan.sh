@@ -23,6 +23,7 @@ for client in wechat qq; do
     bash "$repo/scripts/setup-lan.sh" > "$temporary/$client.log" 2>&1
   grep -q "proxy_pass http://127.0.0.1:$port;" "$root/lan-proxy/nginx.conf"
   grep -q "listen 192.168.1.20:$tls ssl;" "$root/lan-proxy/nginx.conf"
+  grep -Fq 'proxy_set_header CF-Connecting-IP $remote_addr;' "$root/lan-proxy/nginx.conf"
   openssl verify -CAfile "$root/lan-proxy/authority/root.pem" "$root/lan-proxy/tls/server.pem" >/dev/null
   openssl x509 -in "$root/lan-proxy/tls/server.pem" -noout -ext subjectAltName | grep -q 'IP Address:192.168.1.20'
   [ "$(stat -c %a "$root/lan-proxy/authority/root.key")" = 600 ]

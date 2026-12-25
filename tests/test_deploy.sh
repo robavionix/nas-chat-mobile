@@ -23,6 +23,8 @@ PUID=1234 PGID=1234 bash "$fixture/scripts/setup.sh" "$target"
 grep -Eq '^WEB_PASSWORD=[a-f0-9]{48}$' "$target/.env"
 grep -q '^PUID=1234$' "$target/.env"
 [ -x "$target/mobile-services/mobile/python" ]
+[ -x "$target/mobile-init/05-timezone" ]
+[ -f "$target/mobile/requirements-encode.txt" ]
 [ -f "$target/config/mobile/web/index.html" ]
 [ -f "$target/mobile/requirements.txt" ]
 [ ! -e "$target/config/mobile/session.key" ]

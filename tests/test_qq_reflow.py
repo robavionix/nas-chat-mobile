@@ -11,9 +11,23 @@ from client_adapter import get_client
 
 
 class ReflowTests(unittest.TestCase):
+    def test_inline_dialog_bounds_and_offscreen_guard(self):
+        tree = ast.parse(Path('mobile/server.py').read_text(encoding='utf-8'))
+        nodes = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == 'qq_inline_dialog']
+        scope = {'QQ_SCALE': 1, 'Image': Image}
+        exec(compile(ast.Module(body=nodes, type_ignores=[]), 'server.py', 'exec'), scope)
+        frame = Image.new('RGB', (1000, 800), 'gray')
+        ImageDraw.Draw(frame).rectangle((300, 300, 699, 499), fill='white')
+        class Display:
+            def grab(self, x, y, w, h):
+                return frame.crop((x, y, x+w, y+h))
+        box = dict(x=0, y=0, width=1000, height=800, screenWidth=1000, screenHeight=800)
+        self.assertEqual(scope['qq_inline_dialog'](Display(), box), dict(x=292, y=292, width=416, height=216))
+        self.assertIsNone(scope['qq_inline_dialog'](Display(), dict(box, x=-1)))
+
     def test_private_and_group_keep_full_message_column_at_readable_phone_size(self):
         source = ast.parse(Path('mobile/server.py').read_text(encoding='utf-8'))
-        names = ('layout', 'qq_profile', 'qq_send_button', 'fit_qq')
+        names = ('layout', 'qq_inline_dialog', 'qq_profile', 'qq_send_button', 'fit_qq')
         nodes = [node for node in source.body if isinstance(node, ast.FunctionDef) and node.name in names]
         for scale in (1, 2, 3):
             for sidebar in (0, 184):

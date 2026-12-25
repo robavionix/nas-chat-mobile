@@ -286,7 +286,7 @@ async function socketMirror(){
         if(!Number.isSafeInteger(header.seq)||!Array.isArray(header.strips))throw Error('画面序号无效');
         await applyMessage(header,new Uint8Array(buffer,8+hl,bl),valid);
         if(!valid())return finish();
-        mirror.alive=last=performance.now();mirror.streamed=true;
+        mirror.alive=last=performance.now();mirror.streamed=true;if(typeof offlineShown!=='undefined'&&offlineShown){offlineShown=false;message('')}
         mirror.frames++;mirror.bytes+=buffer.byteLength;
         if(!received){transportStatus();if(lan)globalThis.nasLan?.connected?.()}
         received=true;mirror.failures=0;
@@ -357,7 +357,7 @@ async function mirrorLoop(){
       const buffer=await response.arrayBuffer();
       if(controller.signal.aborted||mirror.target!==target)continue;
       await applyFrame(buffer,()=>!controller.signal.aborted&&epoch===mirror.epoch);
-      mirror.alive=performance.now();
+      mirror.alive=performance.now();if(typeof offlineShown!=='undefined'&&offlineShown){offlineShown=false;message('')}
       if(!mirror.key)await new Promise(r=>setTimeout(r,150));
     }catch(e){mirror.key=null;mirror.since=-1;if(!controller.signal.aborted)await new Promise(r=>setTimeout(r,700))}
     finally{clearTimeout(timer)}
@@ -413,7 +413,7 @@ function fitMobilePicture(){
   const popup=activePopup(),mode=popup?'popup':!box.chatReady?'window':view;
   if(lastPaneView!==mode){localOffset=0;contentBottom=null;boundsTime=0;lastPaneView=mode}
   if(popup||!box.chatReady){
-    const area=popup||box,fitWidth=screen.clientWidth/area.width;
+    const area=popup||box.inlineDialog||box,fitWidth=screen.clientWidth/area.width;
     let scale=popup?.kind==='window'?fitWidth:Math.min(fitWidth,screen.clientHeight/area.height,popup?2.4:fitWidth);
     scale*=zoom;
     panes={width:area.width*scale,height:area.height*scale,scale,start:0,base:0,minStart:0,maxStart:0,sections:[{x:area.x,y:area.y,width:area.width,height:area.height,dy:0}]};
@@ -421,7 +421,7 @@ function fitMobilePicture(){
   if(!popup&&box.chatReady)localOffset=panes.start-panes.base;
   stage.dataset.panes=JSON.stringify(panes);
   stage.style.width=panes.width+'px';stage.style.height=panes.height+'px';
-  stage.style.marginTop=popup?Math.max(0,(screen.clientHeight-panes.height)/2)+'px':'';
+  stage.style.marginTop=popup||box.inlineDialog?Math.max(0,(screen.clientHeight-panes.height)/2)+'px':'';
   stage.style.marginLeft=popup||!box.chatReady?Math.max(0,(screen.clientWidth-panes.width)/2)+'px':'';
   const dpr=Math.min(3,devicePixelRatio||1),width=Math.round(panes.width*dpr),height=Math.round(panes.height*dpr);
   if(mobileCanvas.width!==width||mobileCanvas.height!==height){mobileCanvas.width=width;mobileCanvas.height=height}
@@ -497,6 +497,7 @@ function findContentBottom(now){
 function pictureLayoutMatches(){
   const captured=mirror.layout;
   if(!captured)return true;
+  if(JSON.stringify(captured.inlineDialog)!==JSON.stringify(box.inlineDialog))return false;
   if(captured.conversation!==box.conversation||captured.compactList!==box.compactList||captured.popups?.[0]?.id!==box.popups?.[0]?.id)return false;
   if(box.client==='qq'&&box.chatReady&&!popupActive()){
     if(JSON.stringify(captured.panes)!==JSON.stringify(box.panes))return false;

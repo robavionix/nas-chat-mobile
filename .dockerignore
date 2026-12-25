@@ -11,3 +11,4 @@
 !mobile/
 !mobile/requirements.txt
 !mobile/requirements-push.txt
+!mobile/requirements-encode.txt

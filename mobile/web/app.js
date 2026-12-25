@@ -20,7 +20,13 @@ function flushDebug(){
 }
 // The phone picture comes from the server; the remote desktop stream is only used for the full view.
 function connected(){
-  if(view==='full'){try{return frame.contentWindow?.selkiesTransport?.readyState===1}catch{return false}}
+  if(view==='full'){
+    try{
+      if(frame.contentWindow?.selkiesTransport?.readyState===1)return true;
+      const doc=frame.contentDocument,canvas=doc?.querySelector('#videoCanvas'),state=doc?.querySelector('#status-display');
+      return !!(canvas?.width>1&&canvas?.height>1&&state?.classList.contains('hidden'));
+    }catch{return false}
+  }
   return typeof mirror!=='undefined'&&performance.now()-mirror.alive<15000;
 }
 function message(text,error=false){
@@ -45,7 +51,7 @@ async function call(path,data){
 }
 function sameLayout(a,b){
   return a&&b&&a.conversation===b.conversation&&a.compactList===b.compactList&&a.chatReady===b.chatReady&&a.x===b.x&&a.y===b.y&&a.width===b.width&&a.height===b.height
-    &&a.editorReady===b.editorReady&&a.preferredWidth===b.preferredWidth&&JSON.stringify(a.panes)===JSON.stringify(b.panes)
+    &&JSON.stringify(a.inlineDialog)===JSON.stringify(b.inlineDialog)&&a.editorReady===b.editorReady&&a.preferredWidth===b.preferredWidth&&JSON.stringify(a.panes)===JSON.stringify(b.panes)
     &&JSON.stringify(a.popups)===JSON.stringify(b.popups)&&JSON.stringify(a.windows)===JSON.stringify(b.windows);
 }
 function acceptLayout(next){
@@ -57,10 +63,11 @@ function acceptLayout(next){
     if(oldChat!==newChat){draft.value=newChat?(chatDrafts.get(newChat)||''):'';draft.style.height='auto'}
     pendingSend=null;pendingUpload=null;scrollPending=0;resetMessagePicture();
   }
-  const before=activePopup()?.id;
+  const before=activePopup()?.id,enteredChat=!!next.chatReady&&!box?.chatReady;
   box=next;
   if(activePopup()?.id!==before){zoom=1;screen.scrollTop=0;screen.scrollLeft=0;document.querySelector('#zoom').classList.remove('active')}
   applyView();fit();fitPopupWindow();
+  if(enteredChat&&!viewOnly){preparedWindow=false;setTimeout(()=>update(true),0)}
 }
 // Large WeChat windows are reshaped to the phone screen so their text stays readable.
 function fitPopupWindow(){
@@ -163,7 +170,7 @@ function applyView(){
   document.body.classList.toggle('qq',box?.client==='qq');
   document.body.classList.toggle('popup',!!popup);
   document.querySelectorAll('[data-view]').forEach(b=>b.classList.toggle('active',b.dataset.view===view));
-  document.querySelector('#mode-name').textContent=popup?(popup.kind==='menu'?'菜单':popup.name||'弹出窗口'):box?.setupRequired&&view!=='full'?'QQ 窗口 · 可切换全览':!box?.chatReady&&view!=='full'?clientName+'窗口':{chat:'当前聊天',list:'会话列表',full:clientName+'全览'}[view];
+  document.querySelector('#mode-name').textContent=popup?(popup.kind==='menu'?'菜单':popup.name||'弹出窗口'):box?.setupRequired&&view!=='full'?'QQ 窗口 · 可切换全览':box?.inlineDialog&&view!=='full'?'QQ 提示窗口':!box?.chatReady&&view!=='full'?clientName+'窗口':{chat:'当前聊天',list:'会话列表',full:clientName+'全览'}[view];
   document.querySelector('#composer').style.display=chatOpen()&&view!=='list'?'':'none';
   if(popup){
     document.querySelector('#popup-name').textContent=popup.kind==='menu'?'点选菜单项':(popup.name||'聊天客户端窗口');
@@ -428,11 +435,11 @@ frame.addEventListener('load',()=>{if(view==='full')setTimeout(()=>{fit();update
 function periodicLayoutUpdate(){
   // A healthy WS already publishes layout changes. Keep HTTP checks for the
   // compatible/full view, startup and recovery instead of duplicating traffic.
-  if(!document.hidden&&(view==='full'||typeof mirror==='undefined'||mirror.mode!=='websocket'||!connected()||!box||transientError))update();
+  if(!document.hidden&&(view==='full'||typeof mirror==='undefined'||mirror.mode!=='websocket'||!connected()||!box||transientError||offlineShown))update();
 }
 document.addEventListener('DOMContentLoaded',()=>{setInterval(periodicLayoutUpdate,15000);viewport();controls();update()});
 debugLog('load',{agent:navigator.userAgent,width:innerWidth,height:innerHeight,dpr:devicePixelRatio,standalone:!!navigator.standalone});
-const mobileWorkerRegistration='serviceWorker'in navigator?navigator.serviceWorker.register('./sw.js?v=0.6.5',{updateViaCache:'none'}).catch(()=>null):Promise.resolve(null);
+const mobileWorkerRegistration='serviceWorker'in navigator?navigator.serviceWorker.register('./sw.js?v=0.6.6',{updateViaCache:'none'}).catch(()=>null):Promise.resolve(null);
 
 // Optional LAN configuration is generated on the deployment host, never baked into the bundle.
 fetch('/mobile/lan-config.json',{cache:'no-store'}).then(r=>r.ok?r.json():{}).then(config=>{

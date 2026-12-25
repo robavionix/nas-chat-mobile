@@ -28,6 +28,26 @@ class PushTests(unittest.TestCase):
         self.sub = subscription()
         self.identity = self.service.subscribe('session-a', 2000, self.sub)
 
+    def test_native_feed_with_web_push_disabled(self):
+        service = PushService(self.directory.name, origin='')
+        start = service.events('mac', wait=0, preview=True)
+        self.assertTrue(service.native_active(preview=True))
+        self.assertEqual(start['events'], [])
+        service.publish({'source': 'desktop', 'rich': ('title', 'sample'), 'stamp': 0})
+        visible = service.events('mac', 0, 0, start['boot'], True)
+        hidden = service.events('second', 0, 0, start['boot'], False)
+        self.assertEqual(visible['events'][0]['body'], 'sample')
+        self.assertEqual(hidden['events'][0]['body'], '')
+        self.assertEqual(hidden['events'][0]['title'], '')
+        default = service.events('default', 0, 0, start['boot'])
+        self.assertEqual(default['events'][0]['body'], '')
+        service.unsubscribe('mac')
+        self.assertFalse(service.native_active(preview=True))
+        self.assertEqual(service.events('mac', visible['latest'], 0, start['boot'])['events'], [])
+        service.revoke_all()
+        self.assertFalse(service.native_active())
+        self.assertEqual(service.events('new', 0, 0, start['boot'])['events'], [])
+
     def test_origin_and_endpoint_boundaries(self):
         self.assertEqual(public_origin('https://Chat.Example.com:443/'), 'https://chat.example.com')
         for origin in ('http://chat.example.com', 'https://127.0.0.1', 'https://chat.local', 'https://u:p@chat.example.com', 'https://chat.example.com/path'):

@@ -11,18 +11,19 @@ function element(id) {
     classList: {add() {}, remove() {}, toggle() {}, contains: () => false},
     addEventListener(type, fn) { (listeners[type] ||= []).push(fn); },
     dispatch(type, event) { for (const fn of listeners[type] || []) fn(event); },
-    querySelector: () => element('child'), getContext: () => context2d(), focus() {}, blur() {}, setPointerCapture() {},
+    querySelector: () => element('child'), getContext: () => context2d(id), focus() {}, blur() {}, setPointerCapture() {},
     setSelectionRange() {}, setRangeText() {}, replaceChildren() {}, append() {}, remove() {}, click() {}};
 }
-function context2d() {
-  return {fillRect() {}, drawImage() {}, getImageData: (x, y, w, h) => ({data: new Uint8ClampedArray(w * h * 4).fill(250)}),
+function context2d(id) {
+  return {fillRect() {}, drawImage(image) { if (id === '#view') drawn.push(image); }, getImageData: (x, y, w, h) => ({data: new Uint8ClampedArray(w * h * 4).fill(250)}),
     set fillStyle(v) {}, set imageSmoothingEnabled(v) {}, set imageSmoothingQuality(v) {}};
 }
 const elements = {}, $ = selector => (elements[selector] ||= element(selector));
 const layout = {id: '1', x: 0, y: 0, width: 1800, height: 1300, screenWidth: 1800, screenHeight: 2800, chatReady: true, compact: false,
   split: 389, popups: [], conversation: 'c', client: 'wechat', clientLabel: '微信'};
 const calls = [], sockets = [];
-let frameCallbacks = [], failSend = false, uuid = 0;
+let frameCallbacks = [], failSend = false, uuid = 0, tapLayout = layout;
+const drawn = [];
 class FakeSocket { constructor(url) { this.url = url; this.readyState = 1; sockets.push(this); } send() {} close() { this.readyState = 3; } }
 const context = {
   console, Math, JSON, Promise, Error, TypeError, Map, Set, Array, Number, String, Object, Uint8Array, Uint8ClampedArray, ArrayBuffer, DataView,
@@ -40,7 +41,7 @@ const context = {
     const path = url.replace('/mobile-api/', ''), body = options.body ? JSON.parse(options.body) : null;
     calls.push({path, body});
     if (path === 'send' && failSend) return {status: 409, ok: false, json: async () => ({error: '聊天窗口已变化'})};
-    return {status: 200, ok: true, json: async () => ({ok: true, layout})};
+    return {status: 200, ok: true, json: async () => ({ok: true, layout: path === 'tap' ? tapLayout : layout})};
   },
   addEventListener() {}, dispatchEvent() {},
   document: {
@@ -54,9 +55,12 @@ vm.runInNewContext(source, context);
 
 const flush = async () => { for (let i = 0; i < 5; i++) { const fns = frameCallbacks; frameCallbacks = []; fns.forEach(fn => fn(context.performance.now())); await new Promise(r => setTimeout(r, 0)); } };
 const wait = ms => new Promise(r => setTimeout(r, ms));
-function frame() {
-  const header = Buffer.from(JSON.stringify({seq: 1, key: 'k', rect: [0, 0, 1800, 1300], size: [1800, 1300], full: true, strips: [], layout}));
-  const out = Buffer.alloc(8 + header.length); out.writeUInt32BE(header.length); header.copy(out, 8);
+function frame(streamLayout = layout, pixels = false) {
+  const strips = pixels ? [[0, 1, 1, 0, 1800]] : [];
+  const header = Buffer.from(JSON.stringify({seq: 1, key: 'k', rect: [0, 0, 1800, 1300], size: [1800, 1300],
+    full: true, strips, layout: streamLayout}));
+  const out = Buffer.alloc(8 + header.length + Number(pixels));
+  out.writeUInt32BE(header.length); out.writeUInt32BE(Number(pixels), 4); header.copy(out, 8);
   return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength);
 }
 const view = $('#view'), draft = $('#draft');
@@ -115,6 +119,33 @@ const sends = () => calls.filter(c => c.path === 'send').map(c => c.body);
   assert.equal(sends().length, 2); assert.equal(sends()[0].requestId, sends()[1].requestId, 'the retry is the same request');
   assert.equal(draft.value, '');
 
+  // Revisit an already painted chat while the stream is still showing a different conversation.
+  sockets[0].onmessage({data: frame(layout, true)}); await flush(); await wait(210);
+  const other = {...layout, conversation: 'other'};
+  sockets[0].onmessage({data: frame(other, true)}); await flush();
+  const liveCanvas = drawn.at(-1);
+  tapLayout = layout;
+  pointer('pointerdown', 'mouse', 180, 270);
+  view.dispatch('click', {detail: 1, clientX: 180, clientY: 270}); await flush();
+  assert.notEqual(drawn.at(-1), liveCanvas, 'the confirmed target uses its cache while awaiting pixels');
+  assert.equal(draft.hidden, true, 'the cached picture is read-only');
+  calls.length = 0;
+  view.dispatch('click', {detail: 1, clientX: 180, clientY: 270});
+  await flush();
+  assert.deepEqual(actions(), [], 'a cached picture never sends pointer actions');
+  sockets[0].onmessage({data: frame(layout, true)}); await flush();
+  assert.equal(drawn.at(-1), liveCanvas, 'live pixels replace the cache');
+  assert.equal(draft.hidden, false, 'editing resumes after the live frame');
+
+  draft.value = 'unsent';
+  $('#copy-value').value = 'copied';
+  $('#copy-local').hidden = false;
+  await $('#logout').onclick();
+  assert.equal(draft.value, '');
+  assert.equal($('#copy-value').value, '');
+  assert.equal($('#copy-local').hidden, true);
+  assert.equal(view.width, 0);
+  assert.equal(sockets[0].readyState, 3);
   console.log('PASS computer view input: finger tap/long press/drag, trackpad click/secondary/scroll, keyboard keeps the picture, instant ordered sends, failed send returns with its request');
   process.exit(0);
 })().catch(error => { console.error(error); process.exit(1); });

@@ -1,6 +1,6 @@
 // Only versioned application scripts are cached. Documents, messages,
 // credentials, screenshots and all API calls always use the network.
-const ASSET_CACHE='nas-mobile-assets-20261014-1';
+const ASSET_CACHE='nas-mobile-assets-0.6.6';
 self.addEventListener('install', () => self.skipWaiting());
 self.addEventListener('activate',event=>event.waitUntil((async()=>{
   try{for(const name of await caches.keys())if(name.startsWith('nas-mobile-assets-')&&name!==ASSET_CACHE)await caches.delete(name)}catch{}

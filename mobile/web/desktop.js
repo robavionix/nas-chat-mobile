@@ -16,6 +16,8 @@
   const INPUT = 258, TOOLBAR = 56, HEADER = 90;
   // `rect` is the captured screen area; the picture may be reduced by `unit` (QQ at triple scale).
   let box = null, rect = null, size = null, unit = 1, key = null, fit = null, epoch = 0, socket = null, retry = 0;
+  const recentFrames = new Map();
+  let frameLayout = null, preview = null, previewTimer = 0, snapshotTimer = 0;
   let busy = false, paintQueued = false, toastTimer = 0, tapChain = Promise.resolve(), usingLan = false;
 
   try { const v = new URLSearchParams(location.search).get('view'); if (v) localStorage.setItem('nas-chat-view', v); } catch {}
@@ -32,17 +34,20 @@
         headers: data === undefined ? {} : {'Content-Type': 'application/json', 'X-Mobile-Control': '1'},
         body: data === undefined ? undefined : JSON.stringify(data), cache: 'no-store', signal: AbortSignal.timeout(path === 'send' ? 20000 : 9000)});
     } catch { throw Error('连接暂时中断，请稍后重试'); }
-    if (response.status === 401) { location.replace('/mobile/login'); throw Error('请重新登录'); }
+    if (response.status === 401) { endSession(); location.replace('/mobile/login'); throw Error('请重新登录'); }
     let result; try { result = await response.json(); } catch { throw Error('连接暂时繁忙，请稍后再试'); }
     if (!response.ok) { const error = Error(result.error || '操作暂时失败'); error.layout = result.layout; throw error; }
     return result;
   }
   function setStatus(on) {
     $('#dot').classList.toggle('on', on);
-    $('#status').textContent = (label || '聊天') + ' · 电脑视图' + (on ? (usingLan ? ' · 家里直连' : '') : ' · 连接中');
+    const status = $('#status');
+    const text = (label || '聊天') + ' · 电脑视图' + (on ? (usingLan ? ' · 家里直连' : '') : ' · 连接中');
+    if (status.textContent !== text) status.textContent = text;
   }
   function acceptLayout(next) {
     if (!next) return;
+    if (box && (box.client !== next.client || box.id !== next.id || !next.chatReady)) clearPrivateState();
     box = next;
     if (next.clientLabel && !document.body.dataset.label && label !== next.clientLabel) {
       label = next.clientLabel; document.title = label + ' · 电脑视图'; document.body.dataset.client = next.client || '';
@@ -93,7 +98,10 @@
     } finally { shift.width = shift.height = 1; }
   }
   async function apply(header, bytes, valid) {
-    if (header.layout) acceptLayout(header.layout);
+    if (header.layout) {
+      frameLayout = header.layout;
+      acceptLayout(header.layout);
+    }
     if (!header.key) { key = null; schedulePaint(); return; }
     if (header.full || header.key !== key) {
       const [w, h] = header.size || header.rect.slice(2);
@@ -111,7 +119,9 @@
     } finally { for (const picture of pictures) picture?.then(image => image.close?.(), () => {}); }
     if (!valid()) return;
     key = header.key; rect = header.rect; size = header.size || header.rect.slice(2); unit = header.scale || 1;
-    $('#waiting').hidden = true;
+    if (preview && preview.identity === frameIdentity(frameLayout)) clearPreview();
+    $('#waiting').hidden = !preview || !!preview.canvas;
+    if (header.strips.length || header.moves?.length) scheduleSnapshot();
     schedulePaint();
   }
   async function connect() {
@@ -121,6 +131,7 @@
     const lan = await globalThis.nasLan?.stream();
     if (my !== epoch || document.hidden) return;
     usingLan = !!lan;
+    frameLayout = null;
     const ws = new WebSocket((lan ? lan.base : (location.protocol === 'https:' ? 'wss:' : 'ws:') + '//' + location.host) +
       '/mobile-api/ws?quality=' + (lan ? 'lossless' : QUALITY) + '&pipeline=2&layout=desktop&aspect=' + aspect +
       (lan ? '&token=' + encodeURIComponent(lan.token) : ''));
@@ -177,6 +188,54 @@
   addEventListener('nas-lan-change', () => { if (!document.hidden) reconnect(); });
 
   // ---- drawing and coordinates ----
+  function frameIdentity(layout) {
+    if (!layout?.chatReady || !layout.conversation || layout.compactList || layout.popups?.length || layout.inlineDialog)
+      return null;
+    return JSON.stringify([layout.id, layout.conversation, layout.x, layout.y, layout.width, layout.height]);
+  }
+  function scheduleSnapshot() {
+    clearTimeout(snapshotTimer);
+    const identity = frameIdentity(frameLayout);
+    const capturedEpoch = epoch;
+    if (!identity || !key || !socket || mirror.width * mirror.height > 2_500_000) return;
+    snapshotTimer = setTimeout(() => {
+      if (document.hidden || capturedEpoch !== epoch || frameIdentity(frameLayout) !== identity ||
+          frameIdentity(box) !== identity || !key) return;
+      const copy = recentFrames.get(identity)?.canvas ?? document.createElement('canvas');
+      if (copy.width !== mirror.width || copy.height !== mirror.height) {
+        copy.width = mirror.width;
+        copy.height = mirror.height;
+      }
+      copy.getContext('2d').drawImage(mirror, 0, 0);
+      recentFrames.delete(identity);
+      recentFrames.set(identity, {canvas: copy, key});
+      if (recentFrames.size > 4) recentFrames.delete(recentFrames.keys().next().value);
+    }, 180);
+  }
+  function clearPreview() {
+    clearTimeout(previewTimer);
+    if (!preview) return;
+    preview = null;
+    $('#waiting').textContent = '正在连接…';
+    $('#waiting').hidden = !!key;
+    schedulePaint();
+  }
+  function showCachedFrame(before, after) {
+    const identity = frameIdentity(after);
+    if (!identity || frameIdentity(before) === identity || frameIdentity(frameLayout) === identity) return;
+    const cached = recentFrames.get(identity);
+    if (!cached || cached.key !== key) return;
+    preview = {identity, canvas: cached.canvas};
+    clearTimeout(previewTimer);
+    previewTimer = setTimeout(() => {
+      preview.canvas = null;
+      $('#waiting').textContent = '正在刷新会话…';
+      $('#waiting').hidden = false;
+      schedulePaint();
+    }, 1000);
+    placeDraft();
+    schedulePaint();
+  }
   function schedulePaint() { if (!paintQueued) { paintQueued = true; requestAnimationFrame(paint); } }
   function paint() {
     paintQueued = false;
@@ -189,11 +248,12 @@
     const scale = Math.min(w / size[0], h / size[1]), dw = size[0] * scale, dh = size[1] * scale;
     fit = {scale, left: (w - dw) / 2, top: (h - dh) / 2};
     ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = 'high';
-    ctx.drawImage(mirror, 0, 0, size[0], size[1], fit.left * dpr, fit.top * dpr, dw * dpr, dh * dpr);
+    const picture = preview ? preview.canvas : mirror;
+    if (picture) ctx.drawImage(picture, 0, 0, size[0], size[1], fit.left * dpr, fit.top * dpr, dw * dpr, dh * dpr);
     placeDraft();
   }
   function toScreen(cx, cy) {
-    if (!fit || !rect) return null;
+    if (preview || !fit || !rect) return null;
     const x = (cx - fit.left) / fit.scale * unit, y = (cy - fit.top) / fit.scale * unit;
     if (x < 0 || y < 0 || x >= rect[2] || y >= rect[3]) return null;
     return {x: Math.round(rect[0] + x), y: Math.round(rect[1] + y)};
@@ -270,7 +330,7 @@
     return `rgb(${r},${g},${b})`;
   }
   function placeDraft() {
-    typing = nativeInput();
+    typing = preview ? null : nativeInput();
     if (!typing) { draft.hidden = true; return; }
     const a = toClient(typing.text.x, typing.text.y), b = toClient(typing.text.x + typing.text.width, typing.text.y + typing.text.height);
     const font = (box.client === 'qq' ? 14 * (box.uiScale || 1) : 24.5) / unit * fit.scale;
@@ -324,6 +384,7 @@
   const failed = new Map();
   let sendChain = Promise.resolve();
   function sendDraft() {
+    if (preview) return;
     if (busy) return message('文件正在发送，可以先打字，稍后再发');
     const text = draft.value;
     if (!text.trim()) return;
@@ -355,16 +416,37 @@
     dot.style.left = x + 'px'; dot.style.top = y + 'px'; document.body.append(dot);
     setTimeout(() => dot.remove(), 400);
   }
-  function copyLocal(text) {
-    navigator.clipboard?.writeText(text).then(() => message('已复制到这台电脑的剪贴板'), () => message('已复制；浏览器未允许写入剪贴板', true));
+  const copyButton = $('#copy-local'), copyDialog = $('#copy-text'), copyValue = $('#copy-value');
+  let copiedText = null;
+  function offerLocalCopy(text) {
+    if (!box || document.hidden || typeof text !== 'string' || !text) return;
+    copiedText = text;
+    copyButton.hidden = false;
+    message('QQ 或微信已复制文字。点顶部「复制到本机」即可粘贴到其他应用。');
   }
+  if (copyButton) copyButton.onclick = async () => {
+    if (copiedText === null) return;
+    try {
+      // WebKit requires a direct click. The preceding remote action awaited a network response.
+      await navigator.clipboard.writeText(copiedText);
+      message('已复制到本机');
+    } catch {
+      copyValue.value = copiedText;
+      copyDialog.showModal();
+      copyValue.select();
+    }
+  };
+  copyDialog?.addEventListener('close', () => { copyValue.value = ''; });
   function tap(p, button, e, clickCount = 1) {
     ripple(e.clientX, e.clientY);
     tapChain = tapChain.then(async () => {
+      if (preview) return;
+      const before = box;
       try {
         const result = await call('tap', {target: 'desktop', x: p.x, y: p.y, button, ...(clickCount > 1 ? {clickCount} : {})});
         acceptLayout(result.layout);
-        if (result.copied) copyLocal(result.copied);
+        if (button === 1 && clickCount === 1) showCachedFrame(before, result.layout);
+        if (result.copied && copyButton) offerLocalCopy(result.copied);
       } catch (error) { if (error.layout) acceptLayout(error.layout); message(error.message, true); }
     });
   }
@@ -410,7 +492,7 @@
   view.addEventListener('pointerup', endMouseDrag);
   view.addEventListener('pointercancel', endMouseDrag);
   function toScreenClamped(cx, cy) {
-    if (!fit || !rect) return null;
+    if (preview || !fit || !rect) return null;
     const x = Math.min(Math.max((cx - fit.left) / fit.scale * unit, 0), rect[2] - 1);
     const y = Math.min(Math.max((cy - fit.top) / fit.scale * unit, 0), rect[3] - 1);
     return {x: Math.round(rect[0] + x), y: Math.round(rect[1] + y)};
@@ -444,20 +526,38 @@
     if (lastPointer === 'touch') return;
     const p = toScreen(e.clientX, e.clientY); if (p) tap(p, 3, e);
   });
-  let wheelCarry = 0, wheelPoint = null, wheelBusy = false;
+  let wheelCarry = 0, wheelTarget = null, wheelBusy = false;
+  function queueScroll(p, delta) {
+    const conversation = box?.conversation, popup = box?.popups?.[0]?.id ?? null;
+    const pane = box?.split ? p.x >= box.x + box.split : null;
+    if (wheelTarget && (wheelTarget.conversation !== conversation || wheelTarget.popup !== popup || wheelTarget.pane !== pane))
+      wheelCarry = 0;
+    wheelTarget = {...p, conversation, popup, pane};
+    wheelCarry += delta;
+    flushWheel();
+  }
   view.addEventListener('wheel', e => {
     e.preventDefault();
     const p = toScreen(e.clientX, e.clientY); if (!p) return;
-    wheelPoint = p; wheelCarry += e.deltaY * (e.deltaMode === 1 ? 40 : e.deltaMode === 2 ? document.documentElement.clientHeight : 1);
-    flushWheel();
+    queueScroll(p, e.deltaY * (e.deltaMode === 1 ? 40 : e.deltaMode === 2 ? document.documentElement.clientHeight : 1));
   }, {passive: false});
   async function flushWheel() {
-    if (wheelBusy) return;
+    if (wheelBusy || !wheelTarget) return;
+    const {x, y, conversation, popup} = wheelTarget;
+    if (preview || conversation !== box?.conversation || popup !== (box?.popups?.[0]?.id ?? null)) {
+      wheelCarry = 0; wheelTarget = null; return;
+    }
     const steps = Math.trunc(wheelCarry / 64); if (!steps) return;
     const amount = Math.max(-15, Math.min(15, steps)); wheelCarry -= amount * 64; wheelBusy = true;
-    try { await call('scroll', {x: wheelPoint.x, y: wheelPoint.y, amount}); } catch {}
-    wheelBusy = false;
-    if (Math.abs(wheelCarry) >= 64) flushWheel(); else wheelCarry = 0;
+    try { await call('scroll', {x, y, amount, conversation, popup}); }
+    catch (error) {
+      if (wheelTarget?.conversation === conversation && wheelTarget.popup === popup) {
+        wheelCarry = 0; wheelTarget = null;
+      }
+    } finally {
+      wheelBusy = false;
+      if (Math.abs(wheelCarry) >= 64) flushWheel();
+    }
   }
 
   // ---- touch (iPad fingers): tap clicks, long press opens the menu, a drag scrolls, a flick keeps scrolling ----
@@ -468,7 +568,7 @@
   function scrollBy(delta, cx, cy) {
     const p = toScreen(cx, cy); if (!p) return;
     // One remote wheel step moves the client further than a finger; scale the drag to match.
-    wheelPoint = p; wheelCarry += delta * 64 / TOUCH_STEP; flushWheel();
+    queueScroll(p, delta * 64 / TOUCH_STEP);
   }
   function coast(velocity, cx, cy) {
     let v = Math.max(-3, Math.min(3, velocity)), last = performance.now(), start = last;
@@ -515,9 +615,21 @@
 
   // ---- keyboard ----
   document.addEventListener('keydown', e => {
-    if (e.target === draft || $('#sheet').classList.contains('open')) return;
+    if (preview || e.target === draft || copyDialog?.open || $('#sheet').classList.contains('open')) return;
     if (e.key === 'Escape') {
       if (box?.popups?.length) call('window', {action: 'escape', window: box.popups[0].id}).then(r => acceptLayout(r.layout), error => message(error.message, true));
+      return;
+    }
+    if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'c' && copyButton && !getSelection()?.toString()) {
+      if (!box?.chatReady) return;
+      e.preventDefault();
+      tapChain = tapChain.then(async () => {
+        try {
+          const {copied} = await call('keys', {key: 'c', modifiers: ['ctrl']});
+          if (copied) offerLocalCopy(copied);
+          else message('未读到选中的文字，请在聊天内容上拖选，或右键选择「复制」', true);
+        } catch (error) { message(error.message, true); }
+      });
       return;
     }
     if (e.ctrlKey || e.metaKey || e.altKey) return;
@@ -545,7 +657,7 @@
     prepareUpload([...e.dataTransfer.files]);
   });
   function prepareUpload(files) {
-    if (!files.length) return;
+    if (preview || !files.length) return;
     if (!nativeInput() || !box?.conversation) return message('请先在左侧打开要发送的聊天', true);
     if (files.some(f => f.size > 95 * 1024 * 1024)) return message('单个文件不能超过 95MB', true);
     const sheet = $('#sheet'), list = sheet.querySelector('ul'); list.replaceChildren();
@@ -601,7 +713,7 @@
       arm(30000);
       request.upload.onprogress = e => { arm(30000);  if (e.lengthComputable) progress(e.loaded / e.total); };
       request.onload = () => {
-        if (request.status === 401) { location.replace('/mobile/login'); return reject(Error('请重新登录')); }
+        if (request.status === 401) { endSession(); location.replace('/mobile/login'); return reject(Error('请重新登录')); }
         let result = {}; try { result = JSON.parse(request.responseText); } catch {}
         if (request.status >= 200 && request.status < 300 && result.ok === true) resolve(result);
         else { const error = Error(result.error || '发送失败'); error.layout = result.layout; reject(error); }
@@ -614,7 +726,28 @@
   // ---- page ----
   $('#popup-close').onclick = () => closePopup();
   $('#to-phone').onclick = () => { try { localStorage.setItem('nas-chat-view', 'phone'); } catch {} location.href = '/mobile/?view=phone'; };
-  $('#logout').onclick = async () => { try { await call('logout', {}); } catch {} location.replace('/mobile/login'); };
+  function clearPrivateState() {
+    clearTimeout(snapshotTimer);
+    clearPreview();
+    recentFrames.clear();
+    frameLayout = null;
+    copiedText = null;
+    if (copyButton) copyButton.hidden = true;
+    if (copyValue) copyValue.value = '';
+    if (copyDialog?.open) copyDialog.close();
+  }
+  function endSession() {
+    clearPrivateState();
+    epoch++;
+    socket?.close();
+    socket = null;
+    key = fit = rect = box = null;
+    draft.value = '';
+    mirror.width = shift.width = view.width = 0;
+  }
+  addEventListener('pagehide', endSession);
+  addEventListener('pageshow', event => { if (event.persisted) location.reload(); });
+  $('#logout').onclick = async () => { endSession(); try { await call('logout', {}); } catch {} location.replace('/mobile/login'); };
   const shape = () => document.documentElement.clientHeight / Math.max(1, document.documentElement.clientWidth);
   let resizeTimer = 0, shownAspect = shape();
   addEventListener('resize', () => {
@@ -628,7 +761,7 @@
   });
   // Closing the on-screen keyboard can leave the page panned; put it back.
   draft.addEventListener('blur', () => setTimeout(() => { if (document.activeElement !== draft) scrollTo(0, 0); }, 50));
-  document.addEventListener('visibilitychange', () => { if (document.hidden) { epoch++; socket?.close(); socket = null; } else connect(); });
+  document.addEventListener('visibilitychange', () => { if (document.hidden) { clearPrivateState(); epoch++; socket?.close(); socket = null; } else connect(); });
   controls(); setStatus(false); schedulePaint();
   connect();
   call('layout').then(r => { if (!box) acceptLayout(r.layout); }).catch(() => {});

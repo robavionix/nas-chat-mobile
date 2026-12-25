@@ -5,6 +5,7 @@ services:
       context: .
       dockerfile: ${CLIENT_DOCKERFILE:-Dockerfile}
       args:
+        PARALLEL_ENCODE: "${PARALLEL_ENCODE:-0}"
         BASE_IMAGE: ${BASE_IMAGE:-ghcr.io/linuxserver/weixin@sha256:ef55da929cab5fae1f45b902b94918234604fa1473a7a7322383614a51573059}
     container_name: ${CONTAINER_NAME:-chat-remote}
     environment:

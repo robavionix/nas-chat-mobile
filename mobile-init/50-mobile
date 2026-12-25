@@ -135,6 +135,12 @@ if '# mobile-session-v14' not in s or web_marker not in s:
     block=block.replace('/config/mobile/web/', web_root).replace('# mobile-session-v14', '# mobile-session-v14\n  ' + web_marker)
     s=s.replace('  location / {',block+'  location / {')
     p.write_text(s)
+# mobile-entry-canonical-v1: normalize the phone entry before session authentication.
+s=p.read_text()
+if 'location = /mobile {' not in s:
+    s=s.replace('  location = / { return 302 /mobile/; }', '  location = /mobile { return 302 /mobile/$is_args$args; }\n  location = / { return 302 /mobile/; }')
+    p.write_text(s)
+
 # mobile-ws-token-v1: the picture stream authenticates itself (cookie or stream token), so the
 # home-network entry can serve a page opened at the public address without a second login.
 s=p.read_text()

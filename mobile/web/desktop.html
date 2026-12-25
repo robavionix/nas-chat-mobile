@@ -1,4 +1,4 @@
-<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover"><meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><link rel="apple-touch-icon" href="/apple-touch-icon.png"><meta name="theme-color" content="#e9edf1"><link rel="icon" type="image/png" href="./favicon.png?v=0.6.5"><title>聊天 · 电脑视图</title>
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover"><meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><link rel="apple-touch-icon" href="/apple-touch-icon.png"><meta name="theme-color" content="#e9edf1"><link rel="icon" type="image/png" href="./favicon.png?v=0.6.6"><title>聊天 · 电脑视图</title>
 <style>
 :root{--accent:#07c160;--accent-soft:#07c16044;--accent-tint:#07c16014;--accent-text:#0a7a43;--caret:#1aad19}
 body[data-client=qq]{--accent:#0099ff;--accent-soft:#0099ff44;--accent-tint:#0099ff14;--accent-text:#0068b5;--caret:#0099ff}
@@ -30,12 +30,13 @@ body[data-client=qq]{--accent:#0099ff;--accent-soft:#0099ff44;--accent-tint:#009
 </style></head><body>
 <canvas id="view" tabindex="0" aria-label="聊天画面"></canvas>
 <div id="waiting">正在连接…</div>
-<div id="bar"><span id="dot"></span><span id="status">电脑视图</span><button id="lan-pref" title="在家时画面直接从 NAS 传输（需信任 NAS 证书）"></button><button id="attach" title="发送图片或文件到当前聊天">发送文件</button><button id="to-phone" title="切换到手机界面">手机视图</button><button id="logout">退出</button></div>
+<div id="bar"><span id="dot"></span><span id="status">电脑视图</span><button id="lan-pref" title="在家时画面直接从 NAS 传输（需信任 NAS 证书）"></button><button id="copy-local" hidden>复制到本机</button><button id="attach" title="发送图片或文件到当前聊天">发送文件</button><button id="to-phone" title="切换到手机界面">手机视图</button><button id="logout">退出</button></div>
 <textarea id="draft" hidden aria-label="输入消息" autocomplete="off" spellcheck="false"></textarea>
 <input id="picker" type="file" multiple hidden>
 <div id="popupbar" hidden><span id="popup-name"></span><small>Esc</small><button id="popup-close">关闭</button></div>
 <div id="drop">松开即可发送到当前聊天</div>
+<dialog id="copy-text"><form method="dialog"><label for="copy-value">按 Ctrl+C 或 ⌘C 复制选中的文字</label><br><textarea id="copy-value" readonly rows="6" cols="36"></textarea><br><button>关闭</button></form></dialog>
 <div id="sheet"><div class="panel"><h2>发送到这个聊天</h2><p>请核对下面的聊天对象</p><canvas aria-label="当前聊天"></canvas><ul></ul><div class="actions"><button id="upload-cancel">取消</button><button id="upload" class="primary">发送</button></div></div></div>
 <div id="toast" role="status" aria-live="polite"></div>
-<script src="./lan.js?v=0.6.5"></script><script src="./desktop.js?v=0.6.5"></script>
+<script src="./lan.js?v=0.6.6"></script><script src="./desktop.js?v=0.6.6"></script>
 </body></html>

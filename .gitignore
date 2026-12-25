@@ -36,3 +36,4 @@ mobile/preview-audit-*/
 mobile/*.preview-*-tmp
 
 mobile/maintenance/
+macos/dist/

@@ -79,6 +79,10 @@ class PushService:
         self.last_content_source = 'none'
         self.preview_wait = .65
         self.recent_sources = deque(maxlen=64)
+        # native-events-v1: the Mac app long-polls this feed with its own session cookie.
+        self.feed, self.feed_seq, self.feed_boot = deque(maxlen=64), 0, secrets.token_hex(6)
+        self.feed_ready = threading.Condition(self.lock)
+        self.listeners = {}
         try:
             if origin is None:
                 settings = json.loads((self.root / 'settings.json').read_text())
@@ -166,6 +170,9 @@ class PushService:
 
     def unsubscribe(self, owner, identity=None):
         with self.lock:
+            if identity is None:
+                self.listeners.pop(owner, None)
+                self.feed_ready.notify_all()
             self.records = {key: item for key, item in self.records.items()
                             if not (item['owner'] == owner and (identity is None or key == identity))}
             self.test_reports = {key: report for key, report in self.test_reports.items() if key in self.records}
@@ -174,6 +181,10 @@ class PushService:
 
     def revoke_all(self):
         with self.lock:
+            self.listeners.clear()
+            self.feed.clear()
+            self.feed_boot = secrets.token_hex(6)
+            self.feed_ready.notify_all()
             self.records.clear()
             self.test_reports.clear()
             if self.enabled:
@@ -194,6 +205,7 @@ class PushService:
             return False
 
     def notify(self, summary, body, event_id, source='desktop'):
+        self.native_debug(signal=source)  # native-events-v1
         with self.lock:
             now = self.clock()
             self.seen = {key: stamp for key, stamp in self.seen.items() if now - stamp < 60}
@@ -216,6 +228,8 @@ class PushService:
                      'rich':(summary,body) if source == 'desktop' else None, 'ready':threading.Event()}
             self.recent_sources.append(event)
             self.last_event = now
+            if self.native_active():
+                threading.Thread(target=self.publish, args=(event,), daemon=True).start()
             for identity, item in self.records.items():
                 if item['expires'] > now:
                     self.enqueue(identity, item, summary, body, event=event)
@@ -307,13 +321,13 @@ class PushService:
                 self.queue.task_done()
 
     def start(self, snapshot=None):
-        if not self.enabled:
-            return
+        # native-events-v1: detection also feeds the Mac app, so it runs without Web Push configured.
         if snapshot:
             self.preview_reader = MessagePreview(snapshot, self.has_preview_subscribers)
             self.preview_reader.start()
-        for _ in range(2):
-            threading.Thread(target=self.worker, daemon=True).start()
+        if self.enabled:
+            for _ in range(2):
+                threading.Thread(target=self.worker, daemon=True).start()
         threading.Thread(target=self.watch, daemon=True).start()
         self.audio = AudioNotifications(self.client,
             lambda: self.notify('聊天 · 新消息', '你有新的聊天消息，点击查看。',
@@ -323,11 +337,79 @@ class PushService:
 
     def has_subscribers(self):
         with self.lock:
-            return any(item['expires'] > self.clock() for item in self.records.values())
+            return any(item['expires'] > self.clock() for item in self.records.values()) or self.native_active()
 
     def has_preview_subscribers(self):
         with self.lock:
-            return any(item.get('preview') and item['expires'] > self.clock() for item in self.records.values())
+            return (any(item.get('preview') and item['expires'] > self.clock() for item in self.records.values())
+                    or self.native_active(preview=True))
+
+    # native-events-v1
+    def native_active(self, preview=False):
+        """True while a Mac app polled recently (a poll keeps its lease for the wait plus 90 s)."""
+        with self.lock:
+            now = time.monotonic()
+            self.listeners = {key: lease for key, lease in self.listeners.items() if lease[0] > now}
+            return any(lease[1] or not preview for lease in self.listeners.values())
+
+    def publish(self, event):
+        content = event['rich']
+        if not content and event['source'] == 'audio':
+            # Same order as Web Push: a paired desktop notification first, then the list preview.
+            event['ready'].wait(self.preview_wait)
+            content = event['rich']
+            if not content and self.preview_reader and self.native_active(preview=True):
+                try:
+                    content = self.preview_reader.resolve(event['stamp'])
+                except Exception:
+                    content = None
+        reader = self.preview_reader
+        self.native_debug(source=event['source'], rich=bool(event['rich']), content=bool(content),
+                          desktop=self.source, audio=self.audio.state if self.audio else 'none',
+                          reader=reader.state if reader else 'none', result=reader.last_result if reader else 'none',
+                          delay=round(time.monotonic() - event['stamp'], 2))
+        title, body = (plain_text(content[0], 100), plain_text(content[1], 400)) if content else ('', '')
+        with self.feed_ready:
+            if not self.native_active():
+                return
+            if not self.native_active(preview=True):
+                title = body = ''
+            self.feed_seq += 1
+            self.feed.append({'id': self.feed_seq, 'time': self.clock(), 'title': title, 'body': body})
+            self.feed_ready.notify_all()
+
+    def native_debug(self, **data):
+        # Only while config/mobile/debug/enabled exists. States only: message text is never logged.
+        folder = self.root.parent / 'debug'
+        if not (folder / 'enabled').exists():
+            return
+        try:
+            path = folder / 'native-events.log'
+            if path.exists() and path.stat().st_size > 500_000:
+                path.unlink()
+            with open(path, 'a', encoding='utf-8') as output:
+                output.write(json.dumps(dict(data, time=time.strftime('%H:%M:%S'), client=self.client.key)) + '\n')
+        except OSError:
+            pass
+
+    def events(self, owner, after=None, wait=20, boot='', preview=False):
+        """Long-poll: events newer than `after`. The first poll (no `after`) only returns the cursor."""
+        with self.feed_ready:
+            now = time.monotonic()
+            if owner not in self.listeners and len(self.listeners) >= 64:
+                self.listeners.pop(min(self.listeners, key=lambda key: self.listeners[key][0]))
+            self.listeners[owner] = (now + wait + 90, preview is True)
+            if after is not None and boot != self.feed_boot:
+                after = 0  # the gateway restarted: everything in the feed is new to this app
+            if after is None or after > self.feed_seq:
+                return {'boot': self.feed_boot, 'latest': self.feed_seq, 'events': []}
+            epoch = self.feed_boot
+            self.feed_ready.wait_for(lambda: self.feed_seq > after or self.feed_boot != epoch or owner not in self.listeners, timeout=wait)
+            if self.feed_boot != epoch or owner not in self.listeners:
+                return {'boot': self.feed_boot, 'latest': self.feed_seq, 'events': []}
+            fresh = [event for event in self.feed if event['id'] > after and self.clock() - event['time'] < 180]
+            items = [dict(event) if preview else dict(event, title='', body='') for event in fresh]
+            return {'boot': self.feed_boot, 'latest': self.feed_seq, 'events': items}
 
     def accepts_notification(self, app):
         return str(app).casefold() in self.client.notification_apps
@@ -357,6 +439,8 @@ class PushService:
                 if message.message_type != MessageType.METHOD_CALL or message.interface != 'org.freedesktop.Notifications' or message.member != 'Notify':
                     return
                 values = message.body
+                if values:  # native-events-v1: which apps notify (app name only, never the text)
+                    self.native_debug(signal='dbus', app=str(values[0])[:40], accepted=self.accepts_notification(values[0]))
                 if len(values) >= 5 and self.accepts_notification(values[0]):
                     self.notify(values[3], values[4], (message.sender, message.serial))
                 # A monitor must never reply to another connection's method call.

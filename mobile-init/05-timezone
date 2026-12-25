@@ -1,0 +1,10 @@
+#!/usr/bin/with-contenv bash
+set -eu
+# Only use named entries from the container timezone database.
+zone=${TZ:-}
+[[ "$zone" =~ ^[a-zA-Z0-9_+-]+(/[a-zA-Z0-9_+-]+)*$ ]] || exit 0
+file="/usr/share/zoneinfo/$zone"
+[[ -f "$file" && -r "$file" ]] || exit 0
+[[ "$(head -c 4 "$file")" = TZif ]] || exit 0
+ln -snf "$file" /etc/localtime
+printf '%s\n' "$zone" > /etc/timezone

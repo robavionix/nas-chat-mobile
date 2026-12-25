@@ -108,7 +108,9 @@ class ScreenActivityTest(unittest.TestCase):
               'X': Display, 'layout': lambda: layout, 'target_rect': lambda *args: ([0, 0, 16, 16], 'main'),
               'qq_capture_matches': lambda *args: True, 'qq_geometry_cache': {}, 'BAND': 64, 'EDGE': 8, 'QQ_SCALE': 1,
               'encode_strip': lambda *args, **kwargs: (b'image', 'image/jpeg')}
-        exec(compile(ast.Module(body=[phone, runs, method], type_ignores=[]), 'capture-test', 'exec'), ns)
+        encoder = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == 'StripEncoder')
+        ns.update(_simplejpeg=None, _PENDING=object())
+        exec(compile(ast.Module(body=[phone, runs, encoder, method], type_ignores=[]), 'capture-test', 'exec'), ns)
         with self.assertRaises(Finished):
             ns['capture_frames'](None, packets.append, lambda: True, lambda: len(packets) + 1, lambda: .1, 'clear', Activity())
         self.assertLess(len(grabs), 13, 'quiet streams no longer scrape the screen four times per second')

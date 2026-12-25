@@ -32,10 +32,10 @@ cp -- "$source_root"/mobile/*.py "$source_root"/mobile/requirements*.txt "$targe
 cp -- "$source_root"/mobile/web/*.js "$source_root"/mobile/web/*.html \
   "$source_root"/mobile/web/*.png "$source_root"/mobile/web/*.json "$target/config/mobile/web/"
 mkdir -p -- "$target/mobile-init" "$target/mobile-services/mobile"
-cp -- "$source_root/mobile-init/50-mobile" "$target/mobile-init/"
+cp -- "$source_root/mobile-init/05-timezone" "$source_root/mobile-init/50-mobile" "$target/mobile-init/"
 cp -- "$source_root/mobile-services/mobile/run" "$source_root/mobile-services/mobile/python" \
   "$source_root/mobile-services/mobile/healthcheck.py" "$target/mobile-services/mobile/"
-chmod 755 "$target/doctor.sh" "$target/mobile-init/50-mobile" "$target/mobile-services/mobile/run" \
+chmod 755 "$target/mobile-init/05-timezone" "$target/doctor.sh" "$target/mobile-init/50-mobile" "$target/mobile-services/mobile/run" \
   "$target/mobile-services/mobile/python" "$target/mobile-services/mobile/healthcheck.py"
 cat > "$target/.env" <<EOF
 WEB_PASSWORD=$password

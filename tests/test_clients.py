@@ -51,7 +51,7 @@ class ClientTests(unittest.TestCase):
 
     def test_qq_does_not_use_wechat_send_coordinates(self):
         source = ast.parse(Path('mobile/server.py').read_text(encoding='utf-8'))
-        functions = [n for n in source.body if isinstance(n, ast.FunctionDef) and n.name in ('layout', 'validated_chat','qq_profile','qq_send_button')]
+        functions = [n for n in source.body if isinstance(n, ast.FunctionDef) and n.name in ('layout', 'qq_inline_dialog', 'validated_chat','qq_profile','qq_send_button')]
         window = {'id': '1', 'class': 'QQ', 'name': 'QQ', 'override': False, 'types': set(),
                   'width': 1120, 'height': 900, 'x': 0, 'y': 0}
         class Display:
@@ -60,7 +60,7 @@ class ClientTests(unittest.TestCase):
             def __exit__(self, *args): pass
             def windows(self): return [window]
             def grab(self,x,y,width,height): return Image.new('RGB',(width,height),'white')
-        scope = {'X': Display, 'client': get_client('qq'), 'IGNORED_TYPES': set(),'qq_geometry_cache':{},'time':time,'QQ_SCALE':1,'desktop_lease':{'clients':0}}
+        scope = {'X': Display, 'Image': Image, 'client': get_client('qq'), 'IGNORED_TYPES': set(),'qq_geometry_cache':{},'time':time,'QQ_SCALE':1,'desktop_lease':{'clients':0}}
         exec(compile(ast.Module(body=functions, type_ignores=[]), 'server.py', 'exec'), scope)
         current = scope['layout']()
         self.assertEqual(current['client'], 'qq')

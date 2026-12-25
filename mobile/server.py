@@ -546,6 +546,29 @@ def send_point(current):
     return current.get('sendPoint') or [current['x']+current['width']-65,current['y']+current['height']-58]
 
 
+def qq_inline_dialog(display, box):
+    """Expose an in-window modal instead of cropping away its blocked controls."""
+    s=QQ_SCALE;w,h=box['width'],box['height'];x,y=box['x'],box['y']
+    if w < 600*s or h < 450*s or x < 0 or y < 0 or x+w > box['screenWidth'] or y+h > box['screenHeight']:
+        return None
+    probes=[(w-12*s,int(h*.22)),(w-12*s,int(h*.78)),(65*s,int(h*.82))]
+    for px,py in probes:
+        color=display.grab(x+px,y+py,3*s,3*s).resize((1,1),Image.BOX).getpixel((0,0))
+        if not (65<min(color)<=max(color)<190 and max(color)-min(color)<16):return None
+    row=display.grab(x,y+h//2,w,1).convert('L').tobytes()
+    columns=[i for i,v in enumerate(row) if v>225]
+    if not columns:return None
+    left,right=columns[0],columns[-1]+1
+    if not (180*s<right-left<min(800*s,w*.85) and left<w/2<right):return None
+    column=display.grab(x+w//2,y,1,h).convert('L').tobytes()
+    rows=[i for i,v in enumerate(column) if v>225]
+    if not rows:return None
+    top,bottom=rows[0],rows[-1]+1
+    if not (90*s<bottom-top<h*.8 and top<h/2<bottom):return None
+    pad=8*s;left=max(0,left-pad);right=min(w,right+pad);top=max(0,top-pad);bottom=min(h,bottom+pad)
+    return {'x':x+left,'y':y+top,'width':right-left,'height':bottom-top}
+
+
 def layout():
     with X() as x:
         windows = [w for w in x.windows() if w['class'] != 'Selkies-desktop' and not (w['types'] & IGNORED_TYPES)]
@@ -569,6 +592,13 @@ def layout():
         box['compact'] = box['chatReady'] and box['width'] < 1000
         box['compactList'], box['conversation'], box['split'] = False, None, None
         if client.key == 'qq':
+            inline=qq_inline_dialog(x,box) if not popups else None
+            if inline:
+                box.update(inlineDialog=inline,chatReady=False,setupRequired=False,
+                           compact=False,compactList=False,editorReady=False,
+                           conversation='inline:'+box['id'])
+                return box
+
             profile = qq_profile(x, box)
             if profile:
                 box.update(panes={key:profile[key] for key in ('list','chat')},
@@ -839,6 +869,21 @@ def clipboard_owner():
         return _x.XGetSelectionOwner(display.d, display.atom('CLIPBOARD'))
 
 
+def clipboard_snapshot():
+    return clipboard_owner(), clipboard_text()
+
+
+def copied_text_after(before):
+    # Electron and Qt publish the clipboard asynchronously after a native copy.
+    # A different X11 owner also identifies a new copy with identical text.
+    for pause in (.08, .12, .18):
+        time.sleep(pause)
+        owner, text = clipboard_snapshot()
+        if text and (owner, text) != before and not text.startswith('NAS_INPUT_CHECK_') and len(text) <= 20000:
+            return text
+    return None
+
+
 def paste_verified(current, content):
     # Keep the text available while the native app processes Ctrl+V.
     set_clipboard(content)
@@ -1046,6 +1091,10 @@ def target_rect(current, target):
         right = min(current['screenWidth'], max(b['x'] + b['width'] for b in boxes))
         bottom = min(current['screenHeight'], max(b['y'] + b['height'] for b in boxes))
         return [left, top, right - left, bottom - top], 'desktop:' + current['id']
+    if target != 'popup' and current.get('inlineDialog'):
+        area=current['inlineDialog']
+        return [area['x'],area['y'],area['width'],area['height']], 'inline:'+current['id']
+
     if target == 'popup':
         if not current['popups']:
             return None
@@ -1111,6 +1160,72 @@ def encode_strip(image, motion=False, slow=False, quality='clear', draft=False):
         return motion_jpeg(image, slow), 'image/jpeg'
     return jpeg(image, motion if quality == 'adaptive' else False, slow), 'image/jpeg'
 
+
+
+# arm64-parallel-encode-v1: libjpeg-turbo straight from the captured BGRX pixels with the GIL
+# released, so one frame's strips are encoded on all big cores (RK3588: 4x Cortex-A76) at once.
+try:
+    import numpy as _np
+    import simplejpeg as _simplejpeg
+    from concurrent.futures import ThreadPoolExecutor as _ThreadPool
+    _ENCODE_POOL = _ThreadPool(max(1, min(4, (len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else os.cpu_count() or 1))), thread_name_prefix='strip-encode')
+except Exception:  # optional: fall back to Pillow, one strip after another
+    _simplejpeg = None
+_SUBSAMPLING = {0: '444', 1: '422', 2: '420'}
+_PENDING = object()
+
+
+def strip_profile(motion=False, slow=False, quality='clear', draft=False):
+    """The JPEG quality and subsampling encode_strip uses, or None when it downscales first."""
+    if quality == 'lossless' and not motion and not draft:
+        return None  # The final lossless frame must remain PNG.
+    if motion and quality in ('clear', 'lossless'):
+        return (75 if slow else 85), 2
+    if motion and quality == 'adaptive':
+        return None
+    return 92, 1
+
+
+class StripEncoder:
+    """Collects a frame's strips, then encodes them together in strip order."""
+
+    def __init__(self, image, data, stride, depth=4):
+        self.image, self.jobs, self.frame = image, [], None
+        if _simplejpeg is not None and depth in (3, 4):
+            width, height = image.width, image.height
+            rows = _np.frombuffer(data, _np.uint8, count=stride * height).reshape(height, stride)
+            self.frame = rows[:, :width * depth].reshape(height, width, depth)
+            self.colorspace = 'BGRX' if depth == 4 else 'RGB'
+
+    def add(self, left, top, right, size, *args, **options):
+        self.jobs.append((left, top, right, size, args, options))
+        return _PENDING
+
+    def fast(self, job):
+        return self.frame is not None and strip_profile(*job[4], **job[5]) is not None
+
+    def encode(self, job):
+        left, top, right, size, args, options = job
+        if not self.fast(job):
+            return encode_strip(self.image.crop((left, top, right, top + size)), *args, **options)
+        quality, subsampling = strip_profile(*args, **options)
+        view = self.frame[top:top + size, left:right]
+        return _simplejpeg.encode_jpeg(view, quality=quality, colorspace=self.colorspace,
+                                       colorsubsampling=_SUBSAMPLING[subsampling]), 'image/jpeg'
+
+    def finish(self, strips, blobs):
+        jobs, self.jobs = self.jobs, []
+        parallel = sum(map(self.fast, jobs)) > 1
+        futures = {i: _ENCODE_POOL.submit(self.encode, job) for i, job in enumerate(jobs) if parallel and self.fast(job)}
+        results = [None if i in futures else self.encode(job) for i, job in enumerate(jobs)]
+        for i, future in futures.items():
+            results[i] = future.result()
+        pending = iter(results)
+        for entry in strips:
+            if entry[2] is _PENDING:
+                blob, mime = next(pending)
+                entry[2], entry[5] = len(blob), mime
+                blobs.append(blob)
 
 def picture_quality(query):
     quality = query.get('quality', ['clear'])[0]
@@ -1502,21 +1617,19 @@ class Handler(BaseHTTPRequestHandler):
                             band.low[i] = False
                 if any(changed) or any(refine) or moves or header or now - last_send > 5:
                     image = picture or Image.frombuffer('RGB', (width, height), data, 'raw', 'BGRX', stride, 1)
+                    encoder = StripEncoder(image, data, stride, depth)
                     strips = []
                     if full:
                         # A new picture is sent across its full width, without seams between columns.
                         for top, size in strip_runs(range(count), height, 512):
-                            blob, mime = encode_strip(image.crop((0, top, width, top + size)), False, False, profile, draft)
-                            strips.append([top, size, len(blob), 0, width, mime])
-                            blobs.append(blob)
+                            strips.append([top, size, encoder.add(0, top, width, size, False, False, profile, draft), 0, width, None])
                     else:
                         for index, (a, b) in enumerate(columns):
                             for group, quality in ((changed[index], motion), (refine[index], False)):
                                 for top, size in strip_runs(group, height):
-                                    blob, mime = encode_strip(image.crop((a, top, b, top + size)), quality, latency() > .4, profile)
-                                    strips.append([top, size, len(blob), a, b - a, mime])
-                                    blobs.append(blob)
+                                    strips.append([top, size, encoder.add(a, top, b, size, quality, latency() > .4, profile), a, b - a, None])
                     a, b = columns[chat_band]
+                    encoder.finish(strips, blobs)
                     header.update(key=key, rect=rect, size=[width, height], scale=reduce, full=full, strips=strips,
                                   moves=moves, moveLeft=a, moveWidth=b - a)
                 if header:
@@ -1627,17 +1740,15 @@ class Handler(BaseHTTPRequestHandler):
                             phone.edge[i] = edges[i]
                     if changed_strips or refine or moves or edge_strips or header or now - last_send > 5:
                         image = Image.frombuffer('RGB', (width, height), data, 'raw', 'BGRX', stride, 1)
+                        encoder = StripEncoder(image, data, stride, 4)
                         strips, span = [], width if full else main
                         max_rows = 256 if current.get('client') == 'qq' and QQ_SCALE > 1 else 0
                         for group, quality, first in ((changed_strips, motion, draft), (refine, False, False)):
                             for top, size in strip_runs(group, height, max_rows):
-                                blob, mime = encode_strip(image.crop((0, top, span, top + size)), quality, latency() > .4, picture_profile, first)
-                                strips.append([top, size, len(blob), 0, span, mime])
-                                blobs.append(blob)
+                                strips.append([top, size, encoder.add(0, top, span, size, quality, latency() > .4, picture_profile, first), 0, span, None])
                         for top, size in strip_runs(edge_strips, height):
-                            blob, mime = encode_strip(image.crop((main, top, width, top + size)), quality=picture_profile)
-                            strips.append([top, size, len(blob), main, width - main, mime])
-                            blobs.append(blob)
+                            strips.append([top, size, encoder.add(main, top, width, size, quality=picture_profile), main, width - main, None])
+                        encoder.finish(strips, blobs)
                         header.update(key=key, rect=rect, full=full, strips=strips, moves=moves, span=main)
                 if header:
                     header['seq'] = sequence()
@@ -1673,6 +1784,20 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200, ok=True, available=False, reason='推送只在已配置的外网入口提供')
             owner, _ = push_owner(self.headers)
             return self.reply(200, ok=True, **push_service.status(owner))
+        if url.path == '/events':  # native-events-v1
+            if not authenticated(self.headers):
+                return self.reply(401, error='请重新登录')
+            query = parse_qs(url.query)
+            try:
+                after = int(query['after'][0]) if 'after' in query else None
+                wait = min(20.0, max(0.0, float(query.get('wait', ['20'])[0])))
+            except ValueError:
+                return self.reply(400, error='请求格式错误')
+            if after is not None and not 0 <= after < 2**53:
+                return self.reply(400, error='请求格式错误')
+            owner, _ = push_owner(self.headers)
+            return self.reply(200, ok=True, **push_service.events(owner, after, wait, query.get('boot', [''])[0][:32],
+                                                                  query.get('preview', ['0'])[0] == '1'))
         if url.path == '/ws':
             return self.websocket()
         if url.path == '/frame':
@@ -1792,7 +1917,7 @@ class Handler(BaseHTTPRequestHandler):
                 session_key = secrets.token_bytes(32)
                 temporary = keyfile.with_suffix('.tmp'); temporary.write_bytes(session_key); temporary.chmod(0o600); temporary.replace(keyfile)
                 return self.reply(200, cookie=SESSION_COOKIE + '=; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=0', ok=True)
-            actions = {'/send': self.send, '/tap': self.tap, '/view': self.view, '/prepare': self.prepare, '/window': self.window, '/scroll': self.scroll, '/drag': self.drag, '/search': self.search, '/input': self.native_input}
+            actions = {'/send': self.send, '/tap': self.tap, '/view': self.view, '/prepare': self.prepare, '/window': self.window, '/scroll': self.scroll, '/drag': self.drag, '/search': self.search, '/keys': self.keys, '/input': self.native_input}
             if self.path not in actions:
                 return self.reply(404, error='不存在的操作')
             with lock:
@@ -2102,7 +2227,7 @@ class Handler(BaseHTTPRequestHandler):
             band, buttons = (40 * QQ_SCALE, 200 * QQ_SCALE) if current.get('client') == 'qq' else (60, 300)
             if y < current['y'] + band and x >= current['x'] + current['width'] - buttons:
                 return self.reply(400, error='窗口按钮在电脑视图里不可用')
-        before = clipboard_text() if popup and popup['kind'] == 'menu' else None
+        before = clipboard_snapshot() if popup and popup['kind'] == 'menu' and button == 1 else None
         if popup and popup['kind'] != 'menu':
             run('xdotool', 'windowactivate', popup['id'])
         native_click(current, x, y, button, activate=not popup, guard=click_count == 1)
@@ -2112,15 +2237,23 @@ class Handler(BaseHTTPRequestHandler):
         ids = [p['id'] for p in current['popups']]
         result = wait_layout(lambda now: [p['id'] for p in now['popups']] != ids or now['conversation'] != current['conversation'],
                              .9 if button == 3 or popup else .45, .08, fresh=True)
-        copied = None
-        if popup and popup['kind'] == 'menu' and button == 1:
-            time.sleep(.15)
-            after = clipboard_text()
-            if after and after != before and not after.startswith('NAS_INPUT_CHECK_') and len(after) <= 20000:
-                copied = after
+        copied = copied_text_after(before) if before is not None else None
         debug('desktop-tap', button=button, clicks=click_count, popup=popup['kind'] if popup else None, after=brief(result),
               seconds=round(time.monotonic() - started, 2))
         return self.reply(200, ok=True, layout=result, copied=copied)
+
+    def keys(self, payload):
+        # Only remote copy is needed. Keep editing and paste on the verified input path.
+        if payload.get('key') != 'c' or payload.get('modifiers') != ['ctrl']:
+            return self.reply(400, error='按键无效')
+        if not desktop_lease['clients']:
+            return self.reply(409, error='电脑视图尚未连接')
+        current = layout()
+        if not current['chatReady'] or current['popups'] or run('xdotool', 'getactivewindow') != current['id']:
+            return self.reply(409, error='请选择聊天窗口中的文字')
+        before = clipboard_snapshot()
+        run('xdotool', 'key', '--clearmodifiers', 'ctrl+c')
+        return self.reply(200, ok=True, copied=copied_text_after(before))
 
     def native_input(self, payload):
         """The computer view's text box reads or fills the client's own box when a native button needs it."""
@@ -2373,6 +2506,6 @@ def park_client_focus():
         return focus_parking.park()
 def has_push_devices():
     with push_service.lock:
-        return push_service.enabled and any(item['expires'] > time.time() for item in push_service.records.values())
+        return push_service.has_subscribers()
 presence.start(lock, has_push_devices, park_client_focus)
 ThreadingHTTPServer(('127.0.0.1', 8089), Handler).serve_forever()
